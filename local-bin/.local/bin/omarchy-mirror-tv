@@ -1,0 +1,9 @@
+#!/bin/bash
+tv_active=$(hyprctl monitors -j | jq -r '
+  any(.[]; .name == "HDMI-A-1" and ((.disabled // false) == false))')
+
+if [[ "$tv_active" == "true" ]]; then
+  hyprctl keyword monitor "HDMI-A-1,disable"
+else
+  hyprctl keyword monitor "HDMI-A-1,preferred,auto,1,mirror,DP-3"
+fi

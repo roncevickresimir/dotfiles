@@ -1,0 +1,3 @@
+[submodule "omarchy/.config/omarchy/themes/beachvan"]
+	path = omarchy/.config/omarchy/themes/beachvan
+	url = https://github.com/haripako/omarchy-beachvan-theme

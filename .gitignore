@@ -1,0 +1,12 @@
+# Omarchy runtime state — managed by `omarchy theme set`
+omarchy/.config/omarchy/current/
+
+# Backup files created by omarchy migrations
+**/*.bak
+**/*.bak.*
+
+# Neovim plugin lock file (regenerated on install)
+nvim/.config/nvim/lazy-lock.json
+
+# Btop built-in themes (system-provided, not user config)
+btop/.config/btop/themes/

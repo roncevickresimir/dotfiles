@@ -1,0 +1,140 @@
+#!/bin/bash
+
+# Toggle HDMI-A-1 TV output (video + audio + Steam Big Picture)
+
+TV_MONITOR="HDMI-A-1"
+TV_RESOLUTION="3840x2160@60"
+TV_SCALE="1.666667"
+TV_WORKSPACE=11
+GPU_AUDIO_CARD="alsa_card.pci-0000_06_00.1"
+TV_AUDIO_PROFILE="output:hdmi-stereo"
+SCREENSAVER_INHIBIT="$HOME/.local/state/omarchy/toggles/screensaver-off"
+WATCHER_PID_FILE="$HOME/.local/state/omarchy/tv-game-watcher.pid"
+
+# Listens to Hyprland's IPC event socket to react to window open/close events.
+# Moves steam_app windows to the TV workspace and restores Steam fullscreen when a game exits.
+# Self-terminates when the TV monitor is removed.
+start_game_watcher() {
+  local socket="$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock"
+  declare -A game_windows  # tracks known steam_app addresses
+
+  nc -U "$socket" | while IFS= read -r event; do
+    case "$event" in
+      openwindow\>\>*)
+        rest="${event#openwindow>>}"
+        addr="0x${rest%%,*}"
+        class=$(echo "$rest" | cut -d',' -f3)
+        if [[ "$class" =~ ^steam_app ]]; then
+          game_windows[$addr]=1
+          ws=$(hyprctl clients -j | jq -r --arg a "$addr" \
+            '.[] | select(.address == $a) | .workspace.id')
+          if [[ "$ws" != "$TV_WORKSPACE" ]]; then
+            hyprctl dispatch movetoworkspace "$TV_WORKSPACE,address:$addr" 2>/dev/null
+            sleep 0.3
+          fi
+          hyprctl dispatch focuswindow "address:$addr"
+          hyprctl dispatch fullscreen 0
+        fi
+        ;;
+      closewindow\>\>*)
+        addr="0x${event#closewindow>>}"
+        if [[ -n "${game_windows[$addr]}" ]]; then
+          unset "game_windows[$addr]"
+          # Only restore Steam fullscreen when the last game exits
+          if [[ "${#game_windows[@]}" -eq 0 ]]; then
+            sleep 1
+            steam_addr=$(hyprctl clients -j | jq -r --arg ws "$TV_WORKSPACE" \
+              '[.[] | select((.class == "steam") and (.workspace.id == ($ws | tonumber)))] | first | .address // ""')
+            if [[ -n "$steam_addr" && "$steam_addr" != "null" ]]; then
+              hyprctl dispatch focuswindow "address:$steam_addr"
+              hyprctl dispatch fullscreen 0
+            fi
+          fi
+        fi
+        ;;
+      monitorremoved\>\>*)
+        monitor="${event#monitorremoved>>}"
+        [[ "$monitor" == "$TV_MONITOR" ]] && break
+        ;;
+    esac
+  done
+}
+
+focused_monitor=$(omarchy-hyprland-monitor-focused)
+
+tv_active=$(hyprctl monitors -j | jq -r --arg name "$TV_MONITOR" \
+  'any(.[]; .name == $name and ((.disabled // false) == false))')
+
+if [[ "$tv_active" == "true" ]]; then
+  # Stop game watcher
+  if [[ -f "$WATCHER_PID_FILE" ]]; then
+    kill "$(cat "$WATCHER_PID_FILE")" 2>/dev/null
+    rm -f "$WATCHER_PID_FILE"
+  fi
+
+  # Close all windows on the TV workspace
+  addrs=$(hyprctl clients -j | jq -r --arg ws "$TV_WORKSPACE" \
+    '[.[] | select(.workspace.id == ($ws | tonumber))] | .[].address')
+  for addr in $addrs; do
+    hyprctl dispatch closewindow "address:$addr" 2>/dev/null
+  done
+  sleep 0.5
+
+  # Restore system
+  if ! pgrep -x hypridle > /dev/null; then
+    uwsm-app -- hypridle &
+  fi
+  rm -f "$SCREENSAVER_INHIBIT"
+
+  hyprctl keyword windowrulev2 "unset, class:^steam$"
+  hyprctl keyword monitor "$TV_MONITOR,disable"
+  hyprctl keyword monitor "DP-3,preferred,auto,1.666667"
+  pactl set-card-profile "$GPU_AUDIO_CARD" off
+  pkill waybar; uwsm-app -- waybar &
+
+  swayosd-client \
+    --monitor "$focused_monitor" \
+    --custom-message "TV Off" \
+    --custom-icon "display-symbolic"
+else
+  # Enable TV, disable Dell
+  hyprctl keyword monitor "$TV_MONITOR,$TV_RESOLUTION,auto,$TV_SCALE"
+  hyprctl keyword monitor "DP-3,disable"
+
+  # Hyprland may pull a Dell workspace onto the TV when it first enables.
+  # Give it a moment to settle, then send any stolen workspace back to DP-3.
+  sleep 0.5
+  stolen=$(hyprctl monitors -j | jq -r --arg m "$TV_MONITOR" --arg ws "$TV_WORKSPACE" \
+    '.[] | select(.name == $m) | .activeWorkspace.id | select(tostring != $ws)')
+  if [[ -n "$stolen" ]]; then
+    hyprctl dispatch moveworkspacetomonitor "$stolen DP-3"
+  fi
+
+  hyprctl dispatch moveworkspacetomonitor "$TV_WORKSPACE $TV_MONITOR"
+  pactl set-card-profile "$GPU_AUDIO_CARD" "$TV_AUDIO_PROFILE"
+  hyprctl keyword windowrulev2 "workspace $TV_WORKSPACE silent, class:^steam$"
+  pkill waybar; uwsm-app -- waybar &
+
+  if pgrep -x steam > /dev/null; then
+    pkill -TERM steam
+    sleep 2
+    pkill -9 steam 2>/dev/null
+  fi
+
+  pkill hypridle 2>/dev/null
+  mkdir -p "$(dirname "$SCREENSAVER_INHIBIT")"
+  touch "$SCREENSAVER_INHIBIT"
+
+  swayosd-client \
+    --monitor "$focused_monitor" \
+    --custom-message "TV On" \
+    --custom-icon "display-symbolic"
+
+  # Start watcher — give it a moment to connect to the socket before Steam opens
+  start_game_watcher &
+  echo $! > "$WATCHER_PID_FILE"
+  sleep 0.3
+
+  # Launch Steam Big Picture directly on the TV workspace so the fullscreen windowrule fires at open
+  hyprctl dispatch exec "[workspace $TV_WORKSPACE] steam -tenfoot"
+fi
